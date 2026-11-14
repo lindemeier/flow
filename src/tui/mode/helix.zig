@@ -2600,7 +2600,7 @@ fn select_inner_long_word(root: Buffer.Root, cursel: *CurSel, metrics: Buffer.Me
     cursel.*.cursor = next;
 }
 
-const TextobjectScope = enum { inside, around };
+const TextobjectScope = Editor.TextobjectScope;
 
 const CurselOperatorConst = *const fn (root: Buffer.Root, cursel: *CurSel, metrics: Buffer.Metrics) error{Stop}!void;
 
@@ -2846,12 +2846,18 @@ fn match_arg(ctx: command.Context) ?MatchArg {
 
 fn select_textobject(ctx: command.Context, scope: TextobjectScope) command.Result {
     const arg = match_arg(ctx) orelse return error.Stop;
+    const mv = tui.mainview() orelse return;
+    const ed = mv.get_active_editor() orelse return;
+    // the argument textobject needs the syntax tree, so it is not a cursel operator
+    if (std.mem.eql(u8, arg.egc, "a")) {
+        try ed.select_parameter_textobject(scope);
+        ed.clamp(ctx.now);
+        return;
+    }
     const op = textobject_for(scope, arg.egc) orelse {
         const target = pair_target_for(arg.egc) orelse return;
         return select_pair_textobject(ctx, target, arg.count, scope);
     };
-    const mv = tui.mainview() orelse return;
-    const ed = mv.get_active_editor() orelse return;
     const root = ed.buf_root() catch return;
     try ed.with_cursels_const(root, op, ed.metrics);
     ed.clamp(ctx.now);

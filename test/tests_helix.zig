@@ -320,3 +320,74 @@ test "helix mim and mam on an opening bracket select its pair" {
 test "helix mim ignores quotes without a syntax tree" {
     try expect_pair_textobject("f(\"x #[y|]#\", z)\n", .closest, 1, .inside, "f(#[\"x y\", z|]#)\n");
 }
+
+const syntax = @import("syntax");
+const ParameterDirection = @import("tui").exports.editor.ParameterDirection;
+const find_parameter_node = @import("tui").exports.editor.find_parameter_node;
+
+/// returns the text of the parameter found from byte column `col` on row 0
+fn expect_parameter(lang: []const u8, text: [:0]const u8, col: u32, dir: ParameterDirection, expected: ?[]const u8) !void {
+    const query_cache = try syntax.QueryCache.create(std.testing.io, a, .{});
+    defer query_cache.deinit();
+    const syn = try syntax.create_file_type_static(a, lang, query_cache);
+    defer syn.destroy();
+    try syn.refresh_full(text);
+    const root_node = syn.tree.?.getRootNode();
+    const found = find_parameter_node(root_node, .{ .row = 0, .column = col }, dir);
+    if (expected) |exp| {
+        const node = found orelse return error.TestParameterNotFound;
+        try std.testing.expectEqualStrings(exp, text[node.getStartByte()..node.getEndByte()]);
+    } else try std.testing.expect(found == null);
+}
+
+test "find_parameter_node zig parameters and arguments" {
+    const text = "fn f(a: u8, b: u16) void { g(x, h(y, z)); }\n";
+    try expect_parameter("zig", text, 0, .next, "a: u8");
+    try expect_parameter("zig", text, 5, .next, "b: u16");
+    try expect_parameter("zig", text, 12, .next, "x");
+    try expect_parameter("zig", text, 29, .next, "h(y, z)");
+    try expect_parameter("zig", text, 32, .next, "y");
+    try expect_parameter("zig", text, 35, .next, "z");
+    try expect_parameter("zig", text, 36, .next, "z");
+    try expect_parameter("zig", text, 37, .next, null);
+    try expect_parameter("zig", text, 12, .prev, "a: u8");
+    try expect_parameter("zig", text, 35, .prev, "y");
+    try expect_parameter("zig", text, 32, .prev, "x");
+    try expect_parameter("zig", text, 33, .prev, "h(y, z)");
+    try expect_parameter("zig", text, 5, .prev, null);
+}
+
+test "find_parameter_node other grammars" {
+    try expect_parameter("c", "int f(int a, char *b) { return g(a, 1); }\n", 6, .next, "char *b");
+    try expect_parameter("c", "int f(int a, char *b) { return g(a, 1); }\n", 34, .next, "1");
+    try expect_parameter("python", "def f(a, b=1):\n", 6, .next, "b=1");
+    try expect_parameter("rust", "fn f(a: u8, b: u16) {}\n", 5, .next, "b: u16");
+}
+
+const parameter_textobject_range = @import("tui").exports.editor.parameter_textobject_range;
+
+fn expect_parameter_textobject(lang: []const u8, text: [:0]const u8, col: u32, scope: Editor.TextobjectScope, expected: ?[]const u8) !void {
+    const query_cache = try syntax.QueryCache.create(std.testing.io, a, .{});
+    defer query_cache.deinit();
+    const syn = try syntax.create_file_type_static(a, lang, query_cache);
+    defer syn.destroy();
+    try syn.refresh_full(text);
+    const found = parameter_textobject_range(syn.tree.?.getRootNode(), .{ .row = 0, .column = col }, scope);
+    if (expected) |exp| {
+        const found_range = found orelse return error.TestParameterNotFound;
+        try std.testing.expectEqualStrings(exp, text[found_range.start_byte..found_range.end_byte]);
+    } else try std.testing.expect(found == null);
+}
+
+test "parameter_textobject_range inside and around" {
+    const text = "fn f(a: u8, b: u16) void { g(x, h(y, z)); }\n";
+    try expect_parameter_textobject("zig", text, 8, .inside, "a: u8");
+    try expect_parameter_textobject("zig", text, 8, .around, "a: u8, ");
+    try expect_parameter_textobject("zig", text, 15, .inside, "b: u16");
+    // the last parameter takes the separator before it
+    try expect_parameter_textobject("zig", text, 15, .around, ", b: u16");
+    try expect_parameter_textobject("zig", text, 34, .inside, "y");
+    try expect_parameter_textobject("zig", text, 32, .inside, "h(y, z)");
+    try expect_parameter_textobject("zig", text, 32, .around, ", h(y, z)");
+    try expect_parameter_textobject("zig", text, 0, .inside, null);
+}

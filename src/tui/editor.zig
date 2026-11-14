@@ -11,6 +11,7 @@ const ripgrep = @import("ripgrep");
 const tracy = @import("tracy");
 const text_manip = @import("text_manip");
 const syntax = @import("syntax");
+const build_options = @import("build_options");
 const file_type_config = @import("file_type_config");
 const project_manager = @import("project_manager");
 const root_mod = @import("soft_root").root;
@@ -6673,6 +6674,64 @@ pub const Editor = struct {
     }
     pub const select_next_sibling_meta: Meta = .{ .description = "Move selection to next AST sibling node" };
 
+    fn goto_parameter(self: *Self, ctx: Context, dir: ParameterDirection) Result {
+        if (comptime !build_options.use_tree_sitter) return;
+        const syn = self.syntax orelse return;
+        const tree = syn.tree orelse return;
+        const root_node = tree.getRootNode();
+        const root = try self.buf_root();
+        try self.send_editor_jump_source();
+        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
+            // search from the far side of the current selection, so a parameter
+            // selected by a previous jump is skipped
+            var sel = cursel.selection orelse Selection.from_cursor(&cursel.cursor);
+            sel.normalize();
+            const ref = switch (dir) {
+                .next => sel.end,
+                .prev => sel.begin,
+            };
+            const point: syntax.Point = .{
+                .row = @intCast(ref.row),
+                .column = @intCast(root.get_line_width_to_pos(ref.row, ref.col, self.metrics) catch continue),
+            };
+            const node = find_parameter_node(root_node, point, dir) orelse continue;
+            select_node(cursel, node, root, self.metrics);
+        };
+        self.clamp(ctx.now);
+        try self.send_editor_jump_destination();
+    }
+
+    pub fn goto_next_parameter(self: *Self, ctx: Context) Result {
+        return self.goto_parameter(ctx, .next);
+    }
+    pub const goto_next_parameter_meta: Meta = .{ .description = "Select next parameter or argument" };
+
+    pub fn goto_prev_parameter(self: *Self, ctx: Context) Result {
+        return self.goto_parameter(ctx, .prev);
+    }
+    pub const goto_prev_parameter_meta: Meta = .{ .description = "Select previous parameter or argument" };
+
+    pub const TextobjectScope = enum { inside, around };
+
+    /// helix mia / maa; cursels not inside a parameter are left unchanged
+    pub fn select_parameter_textobject(self: *Self, scope: TextobjectScope) !void {
+        if (comptime !build_options.use_tree_sitter) return;
+        const syn = self.syntax orelse return;
+        const tree = syn.tree orelse return;
+        const root_node = tree.getRootNode();
+        const root = try self.buf_root();
+        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
+            const point: syntax.Point = .{
+                .row = @intCast(cursel.cursor.row),
+                .column = @intCast(root.get_line_width_to_pos(cursel.cursor.row, cursel.cursor.col, self.metrics) catch continue),
+            };
+            const range = parameter_textobject_range(root_node, point, scope) orelse continue;
+            const sel = selection_from_range(range, root, self.metrics);
+            cursel.selection = sel;
+            cursel.cursor = sel.end;
+        };
+    }
+
     fn select_prev_sibling_node(self: *Self, root: Buffer.Root, cursel: *CurSel, metrics: Buffer.Metrics) !void {
         const node = try self.top_node_at_cursel(cursel, root, metrics);
         if (node.isNull()) return error.Stop;
@@ -10623,5 +10682,140 @@ pub fn auto_save_buffer(b: *Buffer, comptime event: @import("config").AutoSaveMo
     if (auto_save and b.is_auto_save() and !b.is_ephemeral() and b.is_dirty() and b.file_state != .changed_on_disk) {
         tp.self_pid().send(.{ "cmd", "save_buffer", .{ b.get_file_path(), "auto_save" } }) catch {};
         std.log.debug("auto save {t} {s}", .{ event, b.get_file_path() });
+    }
+}
+
+// Parameter navigation (helix ]a / [a)
+//
+// Without textobject queries, a parameter is any named, non-comment child of a node
+// whose type names a parameter or argument list. This covers e.g. zig `parameters`
+// and `arguments`, c/cpp `parameter_list` and `argument_list`, python `parameters`
+// and `argument_list`, rust `parameters`, `arguments` and `type_parameters`.
+
+pub const ParameterDirection = enum { next, prev };
+
+fn is_parameter_list_type(node_type: []const u8) bool {
+    return std.mem.endsWith(u8, node_type, "parameters") or
+        std.mem.endsWith(u8, node_type, "arguments") or
+        std.mem.indexOf(u8, node_type, "parameter_list") != null or
+        std.mem.indexOf(u8, node_type, "argument_list") != null;
+}
+
+fn is_parameter_in_list(node: syntax.Node) bool {
+    return node.isNamed() and std.mem.indexOf(u8, node.getType(), "comment") == null;
+}
+
+fn point_before(a: syntax.Point, b: syntax.Point) bool {
+    return a.row < b.row or (a.row == b.row and a.column < b.column);
+}
+
+/// treez.Tree.Cursor declares `context: [2]u32` but TSTreeCursor has `uint32_t context[3]`
+/// (tree_sitter/api.h), and the cursor is returned by value, so that binding is unsafe.
+/// This one matches the C layout. A cursor gives O(1) sibling steps where ts_node_child
+/// and ts_node_next_sibling are O(child count).
+const TreeCursor = if (build_options.use_tree_sitter) extern struct {
+    tree: ?*const anyopaque,
+    id: ?*const anyopaque,
+    context: [3]u32,
+
+    extern fn ts_tree_cursor_new(syntax.Node) TreeCursor;
+    extern fn ts_tree_cursor_delete(*TreeCursor) void;
+    extern fn ts_tree_cursor_current_node(*const TreeCursor) syntax.Node;
+    extern fn ts_tree_cursor_goto_first_child(*TreeCursor) bool;
+    extern fn ts_tree_cursor_goto_next_sibling(*TreeCursor) bool;
+    extern fn ts_tree_cursor_goto_parent(*TreeCursor) bool;
+} else void;
+
+/// The parameter that starts first after `point` (.next), or last before it (.prev),
+/// in document order. Parents precede their descendants in that order.
+pub fn find_parameter_node(root_node: syntax.Node, point: syntax.Point, dir: ParameterDirection) ?syntax.Node {
+    if (comptime !build_options.use_tree_sitter) return null else {
+        if (root_node.isNull()) return null;
+        var cursor = TreeCursor.ts_tree_cursor_new(root_node);
+        defer TreeCursor.ts_tree_cursor_delete(&cursor);
+        const root_is_list = is_parameter_list_type(root_node.getType());
+        return switch (dir) {
+            .next => find_next_parameter(&cursor, point, root_is_list),
+            .prev => blk: {
+                var last: ?syntax.Node = null;
+                find_prev_parameter(&cursor, point, root_is_list, &last);
+                break :blk last;
+            },
+        };
+    }
+}
+
+/// pre-order walk that skips subtrees ending at or before `point`: O(depth * children)
+fn find_next_parameter(cursor: *TreeCursor, point: syntax.Point, parent_is_list: bool) ?syntax.Node {
+    if (!TreeCursor.ts_tree_cursor_goto_first_child(cursor)) return null;
+    defer _ = TreeCursor.ts_tree_cursor_goto_parent(cursor);
+    while (true) {
+        const child = TreeCursor.ts_tree_cursor_current_node(cursor);
+        if (point_before(point, child.getEndPoint())) {
+            if (parent_is_list and is_parameter_in_list(child) and point_before(point, child.getStartPoint()))
+                return child;
+            if (find_next_parameter(cursor, point, is_parameter_list_type(child.getType()))) |found|
+                return found;
+        }
+        if (!TreeCursor.ts_tree_cursor_goto_next_sibling(cursor)) return null;
+    }
+}
+
+/// pre-order walk over nodes starting before `point`, keeping the last match:
+/// O(nodes before point)
+fn find_prev_parameter(cursor: *TreeCursor, point: syntax.Point, parent_is_list: bool, last: *?syntax.Node) void {
+    if (!TreeCursor.ts_tree_cursor_goto_first_child(cursor)) return;
+    defer _ = TreeCursor.ts_tree_cursor_goto_parent(cursor);
+    while (true) {
+        const child = TreeCursor.ts_tree_cursor_current_node(cursor);
+        if (!point_before(child.getStartPoint(), point)) return; // later siblings start later still
+        if (parent_is_list and is_parameter_in_list(child)) last.* = child;
+        find_prev_parameter(cursor, point, is_parameter_list_type(child.getType()), last);
+        if (!TreeCursor.ts_tree_cursor_goto_next_sibling(cursor)) return;
+    }
+}
+
+/// The parameter that encloses `point`, or null. Walks up from the smallest node at
+/// `point`; getParent is O(depth), so this is O(depth^2).
+fn find_enclosing_parameter(root_node: syntax.Node, point: syntax.Point) ?syntax.Node {
+    var node = syntax.Node.externs.ts_node_descendant_for_point_range(root_node, point, point);
+    while (!node.isNull()) {
+        const parent = node.getParent();
+        if (parent.isNull()) return null;
+        if (is_parameter_list_type(parent.getType()) and is_parameter_in_list(node)) return node;
+        node = parent;
+    }
+    return null;
+}
+
+/// helix mia / maa: .inside is the enclosing parameter, .around also takes the
+/// separator up to the next parameter, or back to the previous one for the last
+pub fn parameter_textobject_range(root_node: syntax.Node, point: syntax.Point, scope: Editor.TextobjectScope) ?syntax.Range {
+    if (comptime !build_options.use_tree_sitter) return null else {
+        if (root_node.isNull()) return null;
+        const node = find_enclosing_parameter(root_node, point) orelse return null;
+        var range = node.getRange();
+        if (scope == .inside) return range;
+        const next = next_parameter_sibling(node, .next);
+        if (next) |sibling| {
+            range.end_point = sibling.getStartPoint();
+            range.end_byte = sibling.getStartByte();
+        } else if (next_parameter_sibling(node, .prev)) |sibling| {
+            range.start_point = sibling.getEndPoint();
+            range.start_byte = sibling.getEndByte();
+        }
+        return range;
+    }
+}
+
+fn next_parameter_sibling(node: syntax.Node, dir: ParameterDirection) ?syntax.Node {
+    var sibling = node;
+    while (true) {
+        sibling = switch (dir) {
+            .next => syntax.Node.externs.ts_node_next_named_sibling(sibling),
+            .prev => syntax.Node.externs.ts_node_prev_named_sibling(sibling),
+        };
+        if (sibling.isNull()) return null;
+        if (is_parameter_in_list(sibling)) return sibling;
     }
 }
