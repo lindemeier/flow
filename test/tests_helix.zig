@@ -161,3 +161,114 @@ test "helix match_arg reads the character and an optional count" {
 
     try std.testing.expect(match_arg(command.Context.fmt(.{})) == null);
 }
+
+// The primary selection notation of the helix test suite, ASCII only:
+// `#[foo|]#` covers "foo" with the head at the end, `#[|foo]#` with the head
+// at the start. Selection.begin is the anchor and Selection.end the head.
+const Notated = struct { text: []const u8, sel: Buffer.Selection };
+
+fn offset_pos(text: []const u8, offset: usize) Cursor {
+    var p: Cursor = .{};
+    for (text[0..offset]) |c| {
+        if (c == '\n') {
+            p.row += 1;
+            p.col = 0;
+        } else p.col += 1;
+    }
+    p.target = p.col;
+    return p;
+}
+
+fn pos_offset(text: []const u8, p: Cursor) usize {
+    var row: usize = 0;
+    var offset: usize = 0;
+    while (row < p.row) : (offset += 1) {
+        if (text[offset] == '\n') row += 1;
+    }
+    return offset + p.col;
+}
+
+fn parse_notation(buf: []u8, notated: []const u8) !Notated {
+    const open = std.mem.indexOf(u8, notated, "#[") orelse return error.TestNotationWithoutSelection;
+    const close = std.mem.indexOfPos(u8, notated, open, "]#") orelse return error.TestNotationWithoutSelection;
+    const inner = notated[open + 2 .. close];
+    const bar = std.mem.indexOfScalar(u8, inner, '|') orelse return error.TestNotationWithoutHead;
+    const covered = inner.len - 1;
+    var len: usize = 0;
+    for ([_][]const u8{ notated[0..open], inner[0..bar], inner[bar + 1 ..], notated[close + 2 ..] }) |part| {
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+    }
+    const text = buf[0..len];
+    const start = offset_pos(text, open);
+    const end = offset_pos(text, open + covered);
+    return .{ .text = text, .sel = if (bar == 0) .{ .begin = end, .end = start } else .{ .begin = start, .end = end } };
+}
+
+fn format_notation(buf: []u8, text: []const u8, sel: Buffer.Selection) []const u8 {
+    const anchor = pos_offset(text, sel.begin);
+    const head = pos_offset(text, sel.end);
+    const start = @min(anchor, head);
+    const end = @max(anchor, head);
+    return std.fmt.bufPrint(buf, "{s}#[{s}{s}{s}]#{s}", .{
+        text[0..start],
+        if (head < anchor) "|" else "",
+        text[start..end],
+        if (head < anchor) "" else "|",
+        text[end..],
+    }) catch unreachable;
+}
+
+const PairTarget = helix.test_internal.PairTarget;
+
+fn expect_pair_textobject(before: []const u8, target: PairTarget, count: usize, scope: helix.test_internal.TextobjectScope, after: []const u8) !void {
+    var before_buf: [256]u8 = undefined;
+    const parsed = try parse_notation(&before_buf, before);
+    const now = std.Io.Clock.real.now(std.testing.io);
+    const buffer = try Buffer.create(a, now);
+    defer buffer.deinit();
+    buffer.update(try buffer.load_from_string(parsed.text, &eol_mode, &sanitized), now);
+    const result = helix.test_internal.pair_textobject(buffer.root, parsed.sel, target, count, scope, metrics()) orelse parsed.sel;
+    var result_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(after, format_notation(&result_buf, parsed.text, result));
+}
+
+test "helix test notation round trip" {
+    var buf: [64]u8 = undefined;
+    var out: [64]u8 = undefined;
+    inline for (.{ "a #[bc|]# d\n", "a #[|bc]# d\n", "a\n#[b\nc|]#\n" }) |notated| {
+        const parsed = try parse_notation(&buf, notated);
+        try std.testing.expectEqualStrings(notated, format_notation(&out, parsed.text, parsed.sel));
+    }
+}
+
+// helix-term/tests/test/movement.rs surround_by_character
+test "helix mi with a character selects the count-th pair of that character" {
+    const text = "(so [many {go#[o|]#d} text] here)\n";
+    try expect_pair_textobject(text, .{ .char = "{" }, 1, .inside, "(so [many {#[good|]#} text] here)\n");
+    try expect_pair_textobject(text, .{ .char = "[" }, 1, .inside, "(so [#[many {good} text|]#] here)\n");
+    try expect_pair_textobject(text, .{ .char = "(" }, 1, .inside, "(#[so [many {good} text] here|]#)\n");
+    try expect_pair_textobject(text, .{ .char = ")" }, 1, .inside, "(#[so [many {good} text] here|]#)\n");
+    const quoted = "'so 'many 'go#[o|]#d' text' here'\n";
+    try expect_pair_textobject(quoted, .{ .char = "'" }, 1, .inside, "'so 'many '#[good|]#' text' here'\n");
+    try expect_pair_textobject(quoted, .{ .char = "'" }, 2, .inside, "'so '#[many 'good' text|]#' here'\n");
+    try expect_pair_textobject("'so \"many 'go#[o|]#d' text\" here'\n", .{ .char = "\"" }, 1, .inside, "'so \"#[many 'good' text|]#\" here'\n");
+}
+
+test "helix mi and ma with a character keep the direction of the selection" {
+    try expect_pair_textobject("(so [many {go#[|od]#} text] here)\n", .{ .char = "{" }, 1, .inside, "(so [many {#[|good]#} text] here)\n");
+    try expect_pair_textobject("(so [many {go#[|od]#} text] here)\n", .{ .char = "{" }, 1, .around, "(so [many #[|{good}]# text] here)\n");
+    try expect_pair_textobject("(so [many {go#[od|]#} text] here)\n", .{ .char = "{" }, 1, .around, "(so [many #[{good}|]# text] here)\n");
+}
+
+test "helix mi and ma with a character on a delimiter, across lines and without a pair" {
+    // on the opening or closing delimiter, that delimiter is the first pair
+    try expect_pair_textobject("a #[(|]#b (c)) d\n", .{ .char = "(" }, 1, .inside, "a (#[b (c)|]#) d\n");
+    try expect_pair_textobject("a (b (c)#[)|]# d\n", .{ .char = "(" }, 1, .around, "a #[(b (c))|]# d\n");
+    try expect_pair_textobject("a #[(|]#b (c)) d\n", .{ .char = "(" }, 2, .inside, "a #[(|]#b (c)) d\n");
+    try expect_pair_textobject("f(\n  #[x|]#,\n)\n", .{ .char = "(" }, 1, .inside, "f(#[\n  x,\n|]#)\n");
+    // no pair around the cursor, and pairs after it do not count
+    try expect_pair_textobject("#[a|]#b (c)\n", .{ .char = "(" }, 1, .inside, "#[a|]#b (c)\n");
+    // a cursor on a quote is ambiguous without a syntax tree, as in helix
+    try expect_pair_textobject("'a #['|]#b' c'\n", .{ .char = "'" }, 1, .inside, "'a #['|]#b' c'\n");
+}

@@ -2616,6 +2616,170 @@ fn textobject_for(scope: TextobjectScope, action: []const u8) ?CurselOperatorCon
     return null;
 }
 
+// Pair textobjects, ported from helix-core/src/surround.rs (find_nth_pairs_pos,
+// find_nth_open_pair, find_nth_close_pair) and search.rs (find_nth_char).
+// Positions are characters: a Cursor names the character that starts there.
+
+/// helix match_brackets BRACKETS; any other character pairs with itself
+const brackets = [_][2][]const u8{
+    .{ "(", ")" }, .{ "{", "}" }, .{ "[", "]" },
+    .{ "<", ">" },
+    .{ "‘", "’" },
+    .{ "“", "”" },
+    .{ "«", "»" },
+    .{ "「", "」" },
+    .{ "（", "）" },
+};
+
+const bracket_search_radius = @import("../editor.zig").bracket_search_radius;
+
+const PairTarget = union(enum) { closest, char: []const u8 };
+
+fn pair_of(egc: []const u8) [2][]const u8 {
+    for (brackets) |pair| if (std.mem.eql(u8, egc, pair[0]) or std.mem.eql(u8, egc, pair[1])) return pair;
+    return .{ egc, egc };
+}
+
+fn is_char(root: Buffer.Root, pos: Cursor, egc: []const u8, metrics: Buffer.Metrics) bool {
+    const c = char_at(root, pos, metrics) orelse return false;
+    return std.mem.eql(u8, c, egc);
+}
+
+fn at_buffer_start(pos: Cursor) bool {
+    return pos.row == 0 and pos.col == 0;
+}
+
+/// The n-th unmatched `open` before `pos`; a cursor on `open` is the first.
+fn find_nth_open_pair(root: Buffer.Root, open: []const u8, close: []const u8, pos: Cursor, n: usize, metrics: Buffer.Metrics) ?Cursor {
+    const first = char_at(root, pos, metrics) orelse return null;
+    const count = if (std.mem.eql(u8, first, open)) n - 1 else n;
+    var p = pos;
+    var steps: usize = 0;
+    for (0..count) |_| {
+        var step_over: usize = 0;
+        while (true) {
+            if (at_buffer_start(p) or steps == bracket_search_radius) return null;
+            p = prev_boundary(root, p, metrics);
+            steps += 1;
+            const c = char_at(root, p, metrics) orelse return null;
+            if (std.mem.eql(u8, c, close)) {
+                step_over += 1;
+            } else if (std.mem.eql(u8, c, open)) {
+                if (step_over == 0) break;
+                step_over -= 1;
+            }
+        }
+    }
+    return p;
+}
+
+/// The n-th unmatched `close` after `pos`; a cursor on `close` is the first.
+fn find_nth_close_pair(root: Buffer.Root, open: []const u8, close: []const u8, pos: Cursor, n: usize, metrics: Buffer.Metrics) ?Cursor {
+    const first = char_at(root, pos, metrics) orelse return null;
+    const count = if (std.mem.eql(u8, first, close)) n - 1 else n;
+    var p = pos;
+    var steps: usize = 0;
+    for (0..count) |_| {
+        var step_over: usize = 0;
+        while (true) {
+            if (steps == bracket_search_radius) return null;
+            p = next_boundary(root, p, metrics);
+            steps += 1;
+            const c = char_at(root, p, metrics) orelse return null;
+            if (std.mem.eql(u8, c, open)) {
+                step_over += 1;
+            } else if (std.mem.eql(u8, c, close)) {
+                if (step_over == 0) break;
+                step_over -= 1;
+            }
+        }
+    }
+    return p;
+}
+
+/// The n-th `egc` from `pos` toward `direction`. Forward includes `pos`, backward does not.
+fn find_nth_char(root: Buffer.Root, egc: []const u8, pos: Cursor, n: usize, direction: Direction, metrics: Buffer.Metrics) ?Cursor {
+    var left = n;
+    var p = pos;
+    for (0..bracket_search_radius) |_| {
+        switch (direction) {
+            .forward => {
+                const c = char_at(root, p, metrics) orelse return null;
+                if (std.mem.eql(u8, c, egc)) {
+                    left -= 1;
+                    if (left == 0) return p;
+                }
+                p = next_boundary(root, p, metrics);
+            },
+            .backward => {
+                if (at_buffer_start(p)) return null;
+                p = prev_boundary(root, p, metrics);
+                if (is_char(root, p, egc, metrics)) {
+                    left -= 1;
+                    if (left == 0) return p;
+                }
+            },
+        }
+    }
+    return null;
+}
+
+/// helix find_nth_pairs_pos: the n-th pair of `egc` around the cursor
+/// character of `sel`, as the positions of its open and close characters.
+fn find_nth_pairs(root: Buffer.Root, sel: Selection, egc: []const u8, n: usize, metrics: Buffer.Metrics) ?[2]Cursor {
+    if (!buffer_end(root, metrics).right_of(normalized(sel).end)) return null;
+    const open, const close = pair_of(egc);
+    const pos = cursor_char(root, sel, metrics);
+    if (std.mem.eql(u8, open, close)) {
+        // which side of a quote the cursor is on is ambiguous without a syntax tree
+        if (is_char(root, pos, open, metrics)) return null;
+        return .{
+            find_nth_char(root, open, pos, n, .backward, metrics) orelse return null,
+            find_nth_char(root, close, pos, n, .forward, metrics) orelse return null,
+        };
+    }
+    return .{
+        find_nth_open_pair(root, open, close, pos, n, metrics) orelse return null,
+        find_nth_close_pair(root, open, close, pos, n, metrics) orelse return null,
+    };
+}
+
+/// helix textobject_pair_surround: the inside or around of the count-th pair
+/// around the helix range `sel`, in the direction of `sel`, or null if there
+/// is no such pair.
+fn pair_textobject(root: Buffer.Root, sel: Selection, target: PairTarget, count: usize, scope: TextobjectScope, metrics: Buffer.Metrics) ?Selection {
+    const open, const close = switch (target) {
+        .closest => return null,
+        .char => |egc| find_nth_pairs(root, sel, egc, @max(count, 1), metrics),
+    } orelse return null;
+    const begin, const end = switch (scope) {
+        .inside => .{ next_boundary(root, open, metrics), close },
+        .around => .{ open, next_boundary(root, close, metrics) },
+    };
+    return if (is_forward(sel) or sel.empty())
+        .{ .begin = begin, .end = end }
+    else
+        .{ .begin = end, .end = begin };
+}
+
+fn pair_target_for(action: []const u8) ?PairTarget {
+    if (std.mem.eql(u8, action, "m")) return .closest;
+    if (action.len == 1 and std.ascii.isAlphanumeric(action[0])) return null;
+    return .{ .char = action };
+}
+
+fn select_pair_textobject(ctx: command.Context, target: PairTarget, count: usize, scope: TextobjectScope) command.Result {
+    const mv = tui.mainview() orelse return;
+    const ed = mv.get_active_editor() orelse return;
+    const root = try ed.buf_root();
+    for (ed.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
+        const sel = range_of(root, cursel, ed.metrics);
+        set_range(root, cursel, pair_textobject(root, sel, target, count, scope, ed.metrics) orelse continue, ed.metrics);
+    };
+    merge_ranges(ed);
+    ed.clamp(ctx.now);
+}
+
 const MatchArg = struct { egc: []const u8, count: usize };
 
 /// The arguments of a command that the match mini mode runs: the character
@@ -2632,7 +2796,10 @@ fn match_arg(ctx: command.Context) ?MatchArg {
 
 fn select_textobject(ctx: command.Context, scope: TextobjectScope) command.Result {
     const arg = match_arg(ctx) orelse return error.Stop;
-    const op = textobject_for(scope, arg.egc) orelse return;
+    const op = textobject_for(scope, arg.egc) orelse {
+        const target = pair_target_for(arg.egc) orelse return;
+        return select_pair_textobject(ctx, target, arg.count, scope);
+    };
     const mv = tui.mainview() orelse return;
     const ed = mv.get_active_editor() orelse return;
     const root = ed.buf_root() catch return;
@@ -2902,4 +3069,7 @@ pub const test_internal = struct {
     pub const to_insert_after = private.to_insert_after;
     pub const from_insert = private.from_insert;
     pub const match_arg = private.match_arg;
+    pub const TextobjectScope = private.TextobjectScope;
+    pub const PairTarget = private.PairTarget;
+    pub const pair_textobject = private.pair_textobject;
 };
