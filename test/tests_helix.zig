@@ -143,3 +143,21 @@ test "helix range transforms" {
     try expect_range(forward, h.from_insert(root, h.to_insert_after(root, forward, metrics()), .append, metrics()));
     try expect_range(reversed, h.from_insert(root, reversed, .insert, metrics()));
 }
+
+test "helix match_arg reads the character and an optional count" {
+    const command = @import("command");
+    const match_arg = helix.test_internal.match_arg;
+
+    const plain = match_arg(command.Context.fmt(.{"("})) orelse return error.TestExpectedMatchArg;
+    try std.testing.expectEqualStrings("(", plain.egc);
+    try std.testing.expectEqual(1, plain.count);
+
+    const counted = match_arg(command.Context.fmt(.{ "'", 3 })) orelse return error.TestExpectedMatchArg;
+    try std.testing.expectEqualStrings("'", counted.egc);
+    try std.testing.expectEqual(3, counted.count);
+
+    const zero = match_arg(command.Context.fmt(.{ "(", 0 })) orelse return error.TestExpectedMatchArg;
+    try std.testing.expectEqual(1, zero.count);
+
+    try std.testing.expect(match_arg(command.Context.fmt(.{})) == null);
+}

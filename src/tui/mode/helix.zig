@@ -2616,10 +2616,23 @@ fn textobject_for(scope: TextobjectScope, action: []const u8) ?CurselOperatorCon
     return null;
 }
 
+const MatchArg = struct { egc: []const u8, count: usize };
+
+/// The arguments of a command that the match mini mode runs: the character
+/// typed, and the count typed before the command, if there was one.
+fn match_arg(ctx: command.Context) ?MatchArg {
+    var egc: []const u8 = "";
+    var count: usize = 1;
+    if (ctx.args.match(.{ tp.extract(&egc), tp.extract(&count) }) catch false)
+        return .{ .egc = egc, .count = @max(count, 1) };
+    if (ctx.args.match(.{tp.extract(&egc)}) catch false)
+        return .{ .egc = egc, .count = 1 };
+    return null;
+}
+
 fn select_textobject(ctx: command.Context, scope: TextobjectScope) command.Result {
-    var action: []const u8 = "";
-    if (!try ctx.args.match(.{tp.extract(&action)})) return error.Stop;
-    const op = textobject_for(scope, action) orelse return;
+    const arg = match_arg(ctx) orelse return error.Stop;
+    const op = textobject_for(scope, arg.egc) orelse return;
     const mv = tui.mainview() orelse return;
     const ed = mv.get_active_editor() orelse return;
     const root = ed.buf_root() catch return;
@@ -2698,9 +2711,7 @@ fn find_open_close_pair(bracket: []const u8) struct { left: []const u8, right: [
 }
 
 fn surround_cursel_add(ed: *Editor, root: Buffer.Root, cursel: *CurSel, allocator: Allocator, ctx: command.Context) error{Stop}!Buffer.Root {
-    var encloser: []const u8 = undefined;
-    if (!(ctx.args.match(.{tp.extract(&encloser)}) catch return error.Stop))
-        return error.Stop;
+    const encloser = (match_arg(ctx) orelse return error.Stop).egc;
 
     const enclose_pair = find_open_close_pair(encloser);
     check_selection(cursel, root, ed.metrics);
@@ -2890,4 +2901,5 @@ pub const test_internal = struct {
     pub const collapse = private.collapse;
     pub const to_insert_after = private.to_insert_after;
     pub const from_insert = private.from_insert;
+    pub const match_arg = private.match_arg;
 };
