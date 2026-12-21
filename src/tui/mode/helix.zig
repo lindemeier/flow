@@ -2744,12 +2744,62 @@ fn find_nth_pairs(root: Buffer.Root, sel: Selection, egc: []const u8, n: usize, 
     };
 }
 
+fn bracket_index(egc: []const u8, side: enum { open, close }) ?u8 {
+    for (brackets, 0..) |pair, i| if (std.mem.eql(u8, egc, pair[@backingInt(side)])) return @intCast(i);
+    return null;
+}
+
+const max_closest_pair_depth = 256;
+
+/// helix find_nth_closest_pairs_plain: scan forward from the start of `sel`
+/// for a closing bracket whose opening bracket is not in the scan, and take
+/// the n-th such pair that encloses `sel`, give or take a character.
+///
+/// One change from helix: on a one character selection the bracket under the
+/// cursor does not open a nested pair, so a cursor on an opening bracket
+/// selects its pair instead of the one around it (helix-editor/helix#16572).
+fn find_nth_closest_pairs(root: Buffer.Root, sel: Selection, n: usize, metrics: Buffer.Metrics) ?[2]Cursor {
+    const range = normalized(sel);
+    const from = range.begin;
+    const after_from = next_boundary(root, from, metrics);
+    const before_to = prev_boundary(root, range.end, metrics);
+    const is_cursor = after_from.eql(range.end);
+    var stack: [max_closest_pair_depth]u8 = undefined;
+    var depth: usize = 0;
+    var skip = n;
+    var p = from;
+    for (0..bracket_search_radius) |_| {
+        defer p = next_boundary(root, p, metrics);
+        const c = char_at(root, p, metrics) orelse return null;
+        if (bracket_index(c, .open)) |i| {
+            if (is_cursor and p.eql(from)) continue;
+            if (depth == stack.len) return null;
+            stack[depth] = i;
+            depth += 1;
+            continue;
+        }
+        const i = bracket_index(c, .close) orelse continue;
+        if (depth > 0 and stack[depth - 1] == i) {
+            depth -= 1;
+            continue;
+        }
+        const open_pos = find_nth_open_pair(root, brackets[i][0], brackets[i][1], p, 1, metrics) orelse continue;
+        if (open_pos.right_of(after_from) or before_to.right_of(p)) continue;
+        if (skip > 1) {
+            skip -= 1;
+            continue;
+        }
+        return .{ open_pos, p };
+    }
+    return null;
+}
+
 /// helix textobject_pair_surround: the inside or around of the count-th pair
 /// around the helix range `sel`, in the direction of `sel`, or null if there
 /// is no such pair.
 fn pair_textobject(root: Buffer.Root, sel: Selection, target: PairTarget, count: usize, scope: TextobjectScope, metrics: Buffer.Metrics) ?Selection {
     const open, const close = switch (target) {
-        .closest => return null,
+        .closest => find_nth_closest_pairs(root, sel, @max(count, 1), metrics),
         .char => |egc| find_nth_pairs(root, sel, egc, @max(count, 1), metrics),
     } orelse return null;
     const begin, const end = switch (scope) {

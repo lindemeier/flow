@@ -272,3 +272,51 @@ test "helix mi and ma with a character on a delimiter, across lines and without 
     // a cursor on a quote is ambiguous without a syntax tree, as in helix
     try expect_pair_textobject("'a #['|]#b' c'\n", .{ .char = "'" }, 1, .inside, "'a #['|]#b' c'\n");
 }
+
+// helix-term/tests/test/movement.rs surround_inside_pair and surround_around_pair
+test "helix mim and mam select the count-th closest pair around the selection" {
+    const cases = [_]struct { []const u8, usize, []const u8, []const u8 }{
+        .{ "some (#[t|]#ext) here\n", 1, "some (#[text|]#) here\n", "some #[(text)|]# here\n" },
+        .{ "some (text#[)|]# here\n", 1, "some (#[text|]#) here\n", "some #[(text)|]# here\n" },
+        .{ "so#[m|]#e (text) here\n", 1, "so#[m|]#e (text) here\n", "so#[m|]#e (text) here\n" },
+        .{ "(so (many (go#[o|]#d) text) here)\n", 1, "(so (many (#[good|]#) text) here)\n", "(so (many #[(good)|]# text) here)\n" },
+        .{ "(so (many (go#[o|]#d) text) here)\n", 2, "(so (#[many (good) text|]#) here)\n", "(so #[(many (good) text)|]# here)\n" },
+        .{ "(so (many (go#[o|]#d) text) here)\n", 3, "(#[so (many (good) text) here|]#)\n", "#[(so (many (good) text) here)|]#\n" },
+        .{ "((so)((many) go#[o|]#d (text))(here))\n", 1, "((so)(#[(many) good (text)|]#)(here))\n", "((so)#[((many) good (text))|]#(here))\n" },
+        .{ "((so)((many) go#[o|]#d (text))(here))\n", 2, "(#[(so)((many) good (text))(here)|]#)\n", "#[((so)((many) good (text))(here))|]#\n" },
+        .{ "(so [many {go#[o|]#d} text] here)\n", 1, "(so [many {#[good|]#} text] here)\n", "(so [many #[{good}|]# text] here)\n" },
+        .{ "(so [many {go#[o|]#d} text] here)\n", 2, "(so [#[many {good} text|]#] here)\n", "(so #[[many {good} text]|]# here)\n" },
+        .{ "(so [many {go#[o|]#d} text] here)\n", 3, "(#[so [many {good} text] here|]#)\n", "#[(so [many {good} text] here)|]#\n" },
+        .{ "(so [many {go#[|od]#} text] here)\n", 1, "(so [many {#[|good]#} text] here)\n", "(so [many #[|{good}]# text] here)\n" },
+        .{ "(so [many {go#[|od]#} text] here)\n", 2, "(so [#[|many {good} text]#] here)\n", "(so #[|[many {good} text]]# here)\n" },
+        .{ "(so [many {go#[|od]#} text] here)\n", 3, "(#[|so [many {good} text] here]#)\n", "#[|(so [many {good} text] here)]#\n" },
+        // the pair must enclose the whole selection, not just the cursor
+        .{ "(so (many (go#[od) |]#text) here)\n", 1, "(so (#[many (good) text|]#) here)\n", "(so #[(many (good) text)|]# here)\n" },
+        .{ "(so (many#[ (go|]#od) text) here)\n", 1, "(so (#[many (good) text|]#) here)\n", "(so #[(many (good) text)|]# here)\n" },
+        .{ "(so#[ (many (go|]#od) text) here)\n", 1, "(#[so (many (good) text) here|]#)\n", "#[(so (many (good) text) here)|]#\n" },
+        .{ "(so (many (go#[od) text) |]#here)\n", 1, "(#[so (many (good) text) here|]#)\n", "#[(so (many (good) text) here)|]#\n" },
+    };
+    for (cases) |case| {
+        const before, const count, const inside, const around = case;
+        try expect_pair_textobject(before, .closest, count, .inside, inside);
+        try expect_pair_textobject(before, .closest, count, .around, around);
+    }
+}
+
+test "helix mam on a selected pair selects the pair around it" {
+    try expect_pair_textobject("(so (many #[(good)|]# text) here)\n", .closest, 1, .around, "(so #[(many (good) text)|]# here)\n");
+}
+
+test "helix mim and mam on an opening bracket select its pair" {
+    // helix leaves these unchanged: its scan steps over the pair that starts
+    // at the cursor (the TODO in surround_inside_pair of movement.rs,
+    // reported as helix-editor/helix#16572)
+    try expect_pair_textobject("#[(|]#something)\n", .closest, 1, .inside, "(#[something|]#)\n");
+    try expect_pair_textobject("#[(|]#something)\n", .closest, 1, .around, "#[(something)|]#\n");
+    try expect_pair_textobject("some #[(|]#text) here\n", .closest, 1, .inside, "some (#[text|]#) here\n");
+    try expect_pair_textobject("(a #[(|]#b) c)\n", .closest, 2, .inside, "(#[a (b) c|]#)\n");
+}
+
+test "helix mim ignores quotes without a syntax tree" {
+    try expect_pair_textobject("f(\"x #[y|]#\", z)\n", .closest, 1, .inside, "f(#[\"x y\", z|]#)\n");
+}
